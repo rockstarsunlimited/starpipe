@@ -186,6 +186,7 @@ impl DrainController {
 struct DrainState {
     observed: AtomicBool,
     finish_requested: AtomicBool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     finish_timeout: Duration,
     mode: AtomicU8,
     bytes: Mutex<Vec<u8>>,
