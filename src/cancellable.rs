@@ -293,7 +293,7 @@ mod tests {
     fn cancellation_kills_silent_hung_child() {
         let flag = Arc::new(AtomicBool::new(false));
         let flag_for_thread = Arc::clone(&flag);
-        std::thread::spawn(move || {
+        let cancel_trigger = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
             flag_for_thread.store(true, Ordering::Release);
         });
@@ -305,6 +305,7 @@ mod tests {
         let start = Instant::now();
         let err = run_command_capture_stdout_cancellable(cmd, || flag.load(Ordering::Acquire))
             .unwrap_err();
+        cancel_trigger.join().unwrap();
         assert!(matches!(err, StarpipeError::Cancelled));
         assert!(
             start.elapsed() < Duration::from_secs(2),
