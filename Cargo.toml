@@ -1,0 +1,27 @@
+[package]
+name = "starpipe"
+version = "0.1.0"
+authors = ["Rock Stars Unlimited"]
+edition = "2021"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+description = "Two-mode child-process pipe draining and cancellable stdout capture without blocking on descendant pipe holders."
+repository = "https://github.com/rockstarsunlimited/starpipe"
+documentation = "https://docs.rs/starpipe"
+readme = "README.md"
+keywords = ["subprocess", "process", "pipe", "kqueue", "cancel"]
+categories = ["os", "os::unix-apis", "os::macos-apis"]
+
+[features]
+default = []
+macos-qos = []
+
+[dependencies]
+thiserror = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"
