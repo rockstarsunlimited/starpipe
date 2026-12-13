@@ -69,11 +69,9 @@ fn kill_and_wait(child: &mut Child) {
 ///
 /// - Forces `stdout` and `stderr` to pipes; drains stderr with a standalone [`ChildFdDrain`] so
 ///   the child cannot block on a full stderr pipe.
-/// - Checks `should_cancel()` before spawning, between stdout reads, and after exit; if true,
-///   kills and reaps the child and returns [`StarpipeError::Cancelled`].
-///   Note: `stdout.read` is blocking, so `should_cancel()` is only polled between reads; if a
-///   child hangs silently without writing to stdout, cancellation will not wake the reader until
-///   the child writes, closes stdout, or is signalled externally.
+/// - Checks `should_cancel()` before spawning, while waiting for stdout (polling every 50 ms on
+///   Unix so even a silent, hung child cancels promptly), and after exit; if true, kills and
+///   reaps the child and returns [`StarpipeError::Cancelled`].
 /// - On non-zero exit, returns [`StarpipeError::NonZeroExit`] with the exit status and the
 ///   tail of stderr.
 pub fn run_command_capture_stdout_cancellable(
@@ -146,6 +144,33 @@ fn run_inner(
             kill_and_wait(&mut child);
             let _ = stderr_drain.finish();
             return Err(StarpipeError::Cancelled);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut pfd = libc::pollfd {
+                fd: stdout.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid single `pollfd` struct for `stdout`.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                kill_and_wait(&mut child);
+                let _ = stderr_drain.finish();
+                if should_cancel() {
+                    return Err(StarpipeError::Cancelled);
+                }
+                return Err(StarpipeError::Io(err));
+            }
         }
 
         match stdout.read(&mut buf) {
@@ -259,6 +284,30 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_secs(3),
             "cancellation took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_kills_silent_hung_child() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_for_thread = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag_for_thread.store(true, Ordering::Release);
+        });
+
+        let mut cmd = Command::new("/bin/sh");
+        // Produces zero stdout output; verifies poll-based cancellation wakes promptly.
+        cmd.args(["-c", "sleep 30"]);
+        let start = Instant::now();
+        let err = run_command_capture_stdout_cancellable(cmd, || flag.load(Ordering::Acquire))
+            .unwrap_err();
+        assert!(matches!(err, StarpipeError::Cancelled));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "silent child cancellation took too long: {:?}",
             start.elapsed()
         );
     }
