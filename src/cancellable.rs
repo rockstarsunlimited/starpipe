@@ -71,6 +71,9 @@ fn kill_and_wait(child: &mut Child) {
 ///   the child cannot block on a full stderr pipe.
 /// - Checks `should_cancel()` before spawning, between stdout reads, and after exit; if true,
 ///   kills and reaps the child and returns [`StarpipeError::Cancelled`].
+///   Note: `stdout.read` is blocking, so `should_cancel()` is only polled between reads; if a
+///   child hangs silently without writing to stdout, cancellation will not wake the reader until
+///   the child writes, closes stdout, or is signalled externally.
 /// - On non-zero exit, returns [`StarpipeError::NonZeroExit`] with the exit status and the
 ///   tail of stderr.
 pub fn run_command_capture_stdout_cancellable(
@@ -136,7 +139,7 @@ fn run_inner(
     };
 
     let mut raw: Vec<u8> = Vec::new();
-    let mut buf = [0u8; READ_CHUNK];
+    let mut buf = vec![0u8; READ_CHUNK];
 
     loop {
         if should_cancel() {
@@ -162,7 +165,13 @@ fn run_inner(
 
     drop(stdout);
 
-    let status = child.wait().map_err(StarpipeError::Io)?;
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = stderr_drain.finish();
+            return Err(StarpipeError::Io(error));
+        }
+    };
     let stderr_buf = stderr_drain.finish();
 
     if should_cancel() {
