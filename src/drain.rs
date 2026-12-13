@@ -244,6 +244,8 @@ impl ChildFdDrain {
         observed: bool,
         options: DrainOptions,
     ) -> std::io::Result<Self> {
+        #[cfg(not(target_os = "macos"))]
+        let _ = options;
         let file = File::from(pipe.into());
         #[cfg(target_os = "macos")]
         macos::set_nonblocking(&file)?;
