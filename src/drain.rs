@@ -186,7 +186,7 @@ impl DrainController {
 struct DrainState {
     observed: AtomicBool,
     finish_requested: AtomicBool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     finish_timeout: Duration,
     mode: AtomicU8,
     bytes: Mutex<Vec<u8>>,
@@ -270,6 +270,7 @@ impl ChildFdDrain {
         let state = Arc::new(DrainState {
             observed: AtomicBool::new(observed),
             finish_requested: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
             finish_timeout: options.finish_timeout,
             mode: AtomicU8::new(initial_mode as u8),
             bytes: Mutex::new(Vec::new()),
