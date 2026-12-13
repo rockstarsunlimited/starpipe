@@ -299,8 +299,9 @@ mod tests {
         });
 
         let mut cmd = Command::new("/bin/sh");
-        // Produces zero stdout output; verifies poll-based cancellation wakes promptly.
-        cmd.args(["-c", "sleep 30"]);
+        // `exec` replaces `/bin/sh` with `sleep` so `child.kill()` terminates it directly
+        // without leaving an orphaned grandchild holding the stderr pipe open on Linux.
+        cmd.args(["-c", "exec sleep 30"]);
         let start = Instant::now();
         let err = run_command_capture_stdout_cancellable(cmd, || flag.load(Ordering::Acquire))
             .unwrap_err();
