@@ -1,10 +1,10 @@
 //! Integration tests for `starpipe`.
 
-use starpipe::{
-    run_command_capture_stdout_cancellable, run_command_capture_stdout_with_controller,
-    DrainController, DrainOptions, StarpipeError,
-};
+use starpipe::{run_command_capture_stdout_cancellable, StarpipeError};
+#[cfg(target_os = "macos")]
+use starpipe::{run_command_capture_stdout_with_controller, DrainController, DrainOptions};
 use std::process::Command;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
