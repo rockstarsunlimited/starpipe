@@ -72,7 +72,7 @@ fn main() -> std::io::Result<()> {
 
 ## Optional macOS QoS hints
 
-Enable the `macos-qos` feature to apply Darwin pthread QoS classes (`QOS_CLASS_UTILITY` for dedicated readers, `QOS_CLASS_BACKGROUND` for the shared `kqueue` poller):
+Enable the `macos-qos` feature to apply Darwin pthread QoS classes (`QOS_CLASS_UTILITY` for dedicated readers and the shared `kqueue` poller):
 
 ```toml
 [dependencies]
