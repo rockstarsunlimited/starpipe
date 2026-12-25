@@ -1,0 +1,78 @@
+name: Bench
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BENCH_THRESHOLD: "15"
+
+jobs:
+  gate:
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Benchmark base commit
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git worktree add ../base "$BASE_SHA"
+          if [ ! -d ../base/benches ]; then
+            echo "::notice::Base commit has no benchmarks yet; skipping the gate for this PR"
+            echo "SKIP_GATE=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          cd ../base
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo bench --all-features --benches -- --save-baseline base
+      - name: Benchmark PR head
+        if: env.SKIP_GATE != '1'
+        run: cargo bench --all-features --benches -- --save-baseline head
+      - name: Compare
+        if: env.SKIP_GATE != '1'
+        run: python3 scripts/bench_gate.py compare
+
+  record:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run benchmarks
+        env:
+          BASELINE: ${{ github.ref_name }}
+        run: |
+          SAFE_BASELINE="${BASELINE//\//-}"
+          cargo bench --all-features --benches -- --save-baseline "$SAFE_BASELINE"
+      - name: Summarise scores
+        env:
+          BASELINE: ${{ github.ref_name }}
+        run: |
+          SAFE_BASELINE="${BASELINE//\//-}"
+          python3 scripts/bench_gate.py record "$SAFE_BASELINE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ github.sha }}
+          path: target/criterion
+          retention-days: 90

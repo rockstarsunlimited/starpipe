@@ -12,6 +12,9 @@ readme = "README.md"
 keywords = ["subprocess", "process", "pipe", "kqueue", "cancel"]
 categories = ["os", "os::unix-apis", "os::macos-apis"]
 
+[lib]
+bench = false
+
 [features]
 default = []
 macos-qos = []
@@ -21,6 +24,13 @@ thiserror = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "drain"
+harness = false
 
 [lints.rust]
 missing_docs = "warn"
