@@ -1,6 +1,6 @@
 [package]
 name = "starpipe"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Rock Stars Unlimited"]
 edition = "2021"
 rust-version = "1.88"
