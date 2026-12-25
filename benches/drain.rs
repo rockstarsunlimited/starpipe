@@ -121,7 +121,7 @@ mod unix_benches {
                         controller.start(reader).unwrap()
                     },
                     |drain| black_box(drain.finish()),
-                    BatchSize::SmallInput,
+                    BatchSize::PerIteration,
                 );
             });
 
@@ -140,7 +140,7 @@ mod unix_benches {
                         drop(writer);
                         out
                     },
-                    BatchSize::SmallInput,
+                    BatchSize::PerIteration,
                 );
             });
         }
