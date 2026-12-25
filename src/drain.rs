@@ -27,6 +27,7 @@ impl MarkDoneOnDrop {
         Self { state: Some(state) }
     }
 
+    #[cfg(target_os = "macos")]
     fn disarm(&mut self) {
         self.state = None;
     }
