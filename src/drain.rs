@@ -9,8 +9,37 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::Duration;
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+struct MarkDoneOnDrop {
+    state: Option<Arc<DrainState>>,
+}
+
+impl MarkDoneOnDrop {
+    fn new(state: Arc<DrainState>) -> Self {
+        Self { state: Some(state) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disarm(&mut self) {
+        self.state = None;
+    }
+}
+
+impl Drop for MarkDoneOnDrop {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.mark_done();
+        }
+    }
+}
 
 /// Default maximum duration spent draining buffered tail bytes in [`ChildFdDrain::finish`].
 pub const DEFAULT_FINISH_TIMEOUT: Duration = Duration::from_millis(250);
@@ -144,7 +173,8 @@ impl DrainController {
     /// setting it to `false` demotes dedicated drains back to the shared `kqueue` poller.
     pub fn set_observed(&self, observed: bool) {
         self.inner.observed.store(observed, Ordering::Release);
-        if let Ok(mut drains) = self.inner.live_drains.lock() {
+        {
+            let mut drains = lock_unpoisoned(&self.inner.live_drains);
             drains.retain(|weak| {
                 let Some(state) = weak.upgrade() else {
                     return false;
@@ -175,10 +205,9 @@ impl DrainController {
     ) -> std::io::Result<ChildFdDrain> {
         let observed = self.is_observed();
         let drain = ChildFdDrain::start_internal(pipe, observed, options)?;
-        if let Ok(mut drains) = self.inner.live_drains.lock() {
-            drains.retain(|weak| weak.strong_count() > 0);
-            drains.push(Arc::downgrade(&drain.state));
-        }
+        let mut drains = lock_unpoisoned(&self.inner.live_drains);
+        drains.retain(|weak| weak.strong_count() > 0);
+        drains.push(Arc::downgrade(&drain.state));
         Ok(drain)
     }
 }
@@ -203,10 +232,9 @@ impl DrainState {
     fn mark_done(&self) {
         self.mode
             .store(DrainMode::Finished as u8, Ordering::Release);
-        if let Ok(mut done) = self.done.0.lock() {
-            *done = true;
-            self.done.1.notify_all();
-        }
+        let mut done = lock_unpoisoned(&self.done.0);
+        *done = true;
+        self.done.1.notify_all();
     }
 
     #[cfg(target_os = "macos")]
@@ -312,26 +340,28 @@ impl ChildFdDrain {
         if let Some(poller) = shared_poller() {
             poller.notify();
         }
-        if let Ok(done) = self.state.done.0.lock() {
-            let _guard = self.state.done.1.wait_while(done, |done| !*done);
+        {
+            let done = lock_unpoisoned(&self.state.done.0);
+            let _guard = self
+                .state
+                .done
+                .1
+                .wait_while(done, |done| !*done)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        self.state
-            .bytes
-            .lock()
-            .map(|bytes| bytes.clone())
-            .unwrap_or_default()
+        let mut bytes = lock_unpoisoned(&self.state.bytes);
+        std::mem::take(&mut *bytes)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn spawn_portable_dedicated(mut file: File, state: Arc<DrainState>) {
     std::thread::spawn(move || {
+        let _done_guard = MarkDoneOnDrop::new(Arc::clone(&state));
         let mut bytes = Vec::new();
         let _ = file.read_to_end(&mut bytes);
-        if let Ok(mut output) = state.bytes.lock() {
-            output.extend_from_slice(&bytes);
-        }
-        state.mark_done();
+        let mut output = lock_unpoisoned(&state.bytes);
+        output.extend_from_slice(&bytes);
     });
 }
 
@@ -418,7 +448,9 @@ mod macos {
         let fd = file.as_raw_fd();
         // Readiness is advisory. Neither a stale event nor a finish request may
         // leave a reader blocked behind a descendant holding the pipe open.
+        // SAFETY: `fd` is a valid open descriptor borrowed from `file`.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // SAFETY: `fd` is valid and `flags` came from `F_GETFL`.
         if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -437,6 +469,7 @@ mod macos {
     }
 
     fn submit(kqueue: RawFd, change: &libc::kevent) -> std::io::Result<()> {
+        // SAFETY: `change` points to one initialized `kevent`; output list is null/0.
         let result =
             unsafe { libc::kevent(kqueue, change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
         if result < 0 {
@@ -460,23 +493,49 @@ mod macos {
         let _ = wake.set_nonblocking(false);
     }
 
+    const READ_CHUNK: usize = 262_144;
+    const MAX_READ_BURST: usize = 4 * 1024 * 1024;
+
     fn read_ready(file: &mut File, state: &DrainState) -> bool {
-        let mut chunk = [0_u8; 262_144];
-        match file.read(&mut chunk) {
-            Ok(0) => false,
-            Ok(count) => {
-                if let Ok(mut bytes) = state.bytes.lock() {
-                    bytes.extend_from_slice(&chunk[..count]);
+        let fd = file.as_raw_fd();
+        let mut total_read = 0usize;
+        let mut bytes = lock_unpoisoned(&state.bytes);
+        while total_read < MAX_READ_BURST {
+            bytes.reserve(READ_CHUNK);
+            let len = bytes.len();
+            let max_read = (bytes.capacity() - len).min(READ_CHUNK);
+            // SAFETY: `bytes.reserve(READ_CHUNK)` ensures `max_read` writable bytes
+            // starting at `bytes.as_mut_ptr().add(len)`. `libc::read` writes at most
+            // `max_read` bytes and returns the exact count written.
+            let rc = unsafe {
+                libc::read(
+                    fd,
+                    bytes.as_mut_ptr().add(len).cast::<libc::c_void>(),
+                    max_read,
+                )
+            };
+            if rc > 0 {
+                let count = rc as usize;
+                // SAFETY: `libc::read` initialized `count <= max_read` bytes at `len`.
+                unsafe { bytes.set_len(len + count) };
+                total_read += count;
+                if count < max_read {
+                    // Yield to level-triggered kqueue on short read instead of an extra EAGAIN syscall.
+                    break;
                 }
-                true
+                continue;
             }
-            Err(ref error)
-                if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
-            {
-                true
+            if rc == 0 {
+                return false;
             }
-            Err(_) => false,
+            let error = std::io::Error::last_os_error();
+            match error.kind() {
+                ErrorKind::Interrupted => continue,
+                ErrorKind::WouldBlock => return true,
+                _ => return false,
+            }
         }
+        true
     }
 
     // The direct child has exited. Capture its buffered tail, but do not wait
@@ -517,6 +576,7 @@ mod macos {
         let (tx, rx) = mpsc::sync_channel::<Registration>(1);
         let worker = Box::new(move || {
             if let Ok(mut entry) = rx.recv() {
+                let _done_guard = MarkDoneOnDrop::new(Arc::clone(&entry.state));
                 finish_available(&mut entry.file, &entry.state);
             }
         });
@@ -534,6 +594,7 @@ mod macos {
 
     fn wait_one(kqueue: RawFd) -> std::io::Result<libc::kevent> {
         let mut output = MaybeUninit::<libc::kevent>::uninit();
+        // SAFETY: `output` is a valid out-pointer for one `kevent`; input list is null/0.
         let count = unsafe {
             libc::kevent(
                 kqueue,
@@ -547,6 +608,7 @@ mod macos {
         if count < 0 {
             Err(std::io::Error::last_os_error())
         } else {
+            // SAFETY: `kevent` returned `>= 0` (blocking wait with no timeout yields 1 event).
             Ok(unsafe { output.assume_init() })
         }
     }
@@ -560,7 +622,10 @@ mod macos {
     }
 
     fn run_shared_poller(rx: Receiver<Registration>, mut wake: UnixStream) {
-        set_thread_qos(libc::qos_class_t::QOS_CLASS_BACKGROUND);
+        // Use UTILITY rather than BACKGROUND so Apple Silicon does not throttle
+        // active pipe draining onto efficiency cores.
+        set_thread_qos(libc::qos_class_t::QOS_CLASS_UTILITY);
+        // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
         let kqueue = unsafe { libc::kqueue() };
         if kqueue < 0 {
             run_dedicated_fallback(rx);
@@ -568,6 +633,7 @@ mod macos {
         }
         let wake_fd = wake.as_raw_fd();
         if submit(kqueue, &event(wake_fd, libc::EV_ADD | libc::EV_ENABLE)).is_err() {
+            // SAFETY: `kqueue` is an owned, valid fd.
             unsafe { libc::close(kqueue) };
             run_dedicated_fallback(rx);
             return;
@@ -578,6 +644,7 @@ mod macos {
                 Ok(ready) => ready,
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => {
+                    // SAFETY: `kqueue` is an owned, valid fd.
                     unsafe { libc::close(kqueue) };
                     for (_, entry) in entries.drain() {
                         super::spawn_dedicated(entry.file, entry.state, entry.wake_reader);
@@ -653,10 +720,12 @@ mod macos {
 
     pub(super) fn spawn_dedicated(mut file: File, state: Arc<DrainState>, mut wake: UnixStream) {
         thread::spawn(move || {
+            let mut done_guard = MarkDoneOnDrop::new(Arc::clone(&state));
             set_thread_qos(libc::qos_class_t::QOS_CLASS_UTILITY);
             state
                 .mode
                 .store(DrainMode::Dedicated as u8, Ordering::Release);
+            // SAFETY: `kqueue()` takes no arguments and returns a new fd or -1.
             let kqueue = unsafe { libc::kqueue() };
             if kqueue < 0 {
                 // Resource exhaustion must not turn finish into an EOF-only
@@ -666,25 +735,31 @@ mod macos {
                         finish_available(&mut file, &state);
                         return;
                     }
+                    if !state.observed.load(Ordering::Acquire) {
+                        if let Some(poller) = super::shared_poller() {
+                            done_guard.disarm();
+                            poller.register(file, state, wake);
+                            return;
+                        }
+                    }
                     let mut descriptor = libc::pollfd {
                         fd: file.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
                     };
+                    // SAFETY: `descriptor` is a valid single `pollfd`.
                     let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
                     if ready < 0 {
                         let error = std::io::Error::last_os_error();
                         if error.kind() == ErrorKind::Interrupted {
                             continue;
                         }
-                        state.mark_done();
                         return;
                     }
                     if ready > 0
                         && (descriptor.revents & (libc::POLLIN | libc::POLLHUP) == 0
                             || !read_ready(&mut file, &state))
                     {
-                        state.mark_done();
                         return;
                     }
                 }
@@ -694,13 +769,14 @@ mod macos {
             if submit(kqueue, &event(file_fd, libc::EV_ADD | libc::EV_ENABLE)).is_err()
                 || submit(kqueue, &event(wake_fd, libc::EV_ADD | libc::EV_ENABLE)).is_err()
             {
+                // SAFETY: `kqueue` is an owned, valid fd.
                 unsafe { libc::close(kqueue) };
-                state.mark_done();
                 return;
             }
             loop {
                 if state.finish_requested.load(Ordering::Acquire) {
                     finish_available(&mut file, &state);
+                    // SAFETY: `kqueue` is an owned, valid fd.
                     unsafe { libc::close(kqueue) };
                     return;
                 }
@@ -709,6 +785,7 @@ mod macos {
                     Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                     Err(_) => {
                         finish_available(&mut file, &state);
+                        // SAFETY: `kqueue` is an owned, valid fd.
                         unsafe { libc::close(kqueue) };
                         return;
                     }
@@ -719,14 +796,16 @@ mod macos {
                         && !state.finish_requested.load(Ordering::Acquire)
                     {
                         if let Some(poller) = super::shared_poller() {
+                            // SAFETY: `kqueue` is an owned, valid fd.
                             unsafe { libc::close(kqueue) };
+                            done_guard.disarm();
                             poller.register(file, state, wake);
                             return;
                         }
                     }
                 } else if !read_ready(&mut file, &state) {
+                    // SAFETY: `kqueue` is an owned, valid fd.
                     unsafe { libc::close(kqueue) };
-                    state.mark_done();
                     return;
                 }
             }
@@ -894,6 +973,21 @@ mod tests {
             .expect("write dedicated again");
         drop(writer);
         assert_eq!(drain.finish(), b"dedicated-shared-dedicated-again");
+    }
+
+    #[test]
+    fn poisoned_bytes_mutex_is_recovered_on_finish() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"preserved").unwrap();
+        drop(writer);
+        let drain = ChildFdDrain::start(reader).unwrap();
+        let state = Arc::clone(&drain.state);
+        let _ = thread::spawn(move || {
+            let _guard = state.bytes.lock().unwrap();
+            panic!("simulate mutex poison");
+        })
+        .join();
+        assert_eq!(drain.finish(), b"preserved");
     }
 
     #[test]
