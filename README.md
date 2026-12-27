@@ -104,7 +104,7 @@ Enable the `macos-qos` feature to apply Darwin pthread QoS classes (`QOS_CLASS_U
 
 ```toml
 [dependencies]
-starpipe = { version = "0.1", features = ["macos-qos"] }
+starpipe = { version = "0.2", features = ["macos-qos"] }
 ```
 
 ## How it compares

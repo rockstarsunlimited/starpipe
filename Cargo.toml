@@ -1,11 +1,11 @@
 [package]
 name = "starpipe"
-version = "0.1.1"
+version = "0.2.0"
 authors = ["Rock Stars Unlimited"]
 edition = "2021"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "Two-mode child-process pipe draining and cancellable stdout capture without blocking on descendant pipe holders."
+description = "Two-mode child-process pipe draining with bounded/discard retention, streaming line callbacks, and cancellable stdout capture without blocking on descendant pipe holders."
 repository = "https://github.com/rockstarsunlimited/starpipe"
 documentation = "https://docs.rs/starpipe"
 readme = "README.md"

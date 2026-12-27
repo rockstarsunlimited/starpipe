@@ -12,8 +12,9 @@
 //!
 //! Drains support [`DrainRetention::Collect`] (default), [`DrainRetention::Discard`] (zero-buffer
 //! draining to EOF), [`DrainRetention::Bounded`] (per-drain and optional shared atomic byte
-//! caps), and streaming UTF-8 lossy line callbacks via [`ChildFdDrain::start_lines`] and
-//! [`DrainController::start_lines`].
+//! caps), streaming UTF-8 lossy line callbacks via [`ChildFdDrain::start_lines`] and
+//! [`DrainController::start_lines`], and custom child spawning via
+//! [`run_command_capture_stdout_with_spawner`].
 //!
 //! # Example
 //!
