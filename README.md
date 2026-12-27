@@ -70,6 +70,34 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
+### Bounded and discard retention
+
+Use `DrainRetention` with `start_with_retention` or `start_with_options_and_retention` to keep
+draining pipes to EOF without unbounded memory growth:
+
+- `DrainRetention::Collect`: retains all bytes (the default).
+- `DrainRetention::Discard`: drains to EOF without buffering bytes in memory.
+- `DrainRetention::Bounded { max_bytes, shared_budget }`: retains at most `max_bytes` bytes (and
+  optionally draws from a shared `Arc<AtomicUsize>` remaining-byte budget across multiple drains),
+  then continues draining and discarding until EOF.
+
+Call `ChildFdDrain::finish_output()` to retrieve a `DrainOutput { bytes, bytes_seen, truncated }`.
+
+### Streaming line callbacks
+
+Use `ChildFdDrain::start_lines` or `DrainController::start_lines` to stream lossy UTF-8 lines to a
+`FnMut(&str) + Send + 'static` callback as bytes arrive. Line-callback drains run on dedicated
+reader threads so slow callbacks cannot stall the shared `kqueue` poller, split multi-chunk lines
+and CRLF endings cleanly, deliver any unterminated trailing line before completion, and bound
+unterminated lines to `DEFAULT_MAX_LINE_BYTES` (1 MiB).
+
+### Custom spawner hook
+
+Use `run_command_capture_stdout_with_spawner` to supply a custom
+`FnOnce(&mut Command) -> std::io::Result<Child>` (for example to configure process groups or record
+the child PID) while reusing the 50 ms `poll()` cancellation loop, concurrent stderr drain, and
+`StarpipeError::NonZeroExit` tail-snippet handling.
+
 ## Optional macOS QoS hints
 
 Enable the `macos-qos` feature to apply Darwin pthread QoS classes (`QOS_CLASS_UTILITY` for dedicated readers and the shared `kqueue` poller):

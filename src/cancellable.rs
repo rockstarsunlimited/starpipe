@@ -10,8 +10,9 @@ use thiserror::Error;
 const READ_CHUNK: usize = 262_144;
 const STDERR_TAIL_LINES: usize = 30;
 
-/// Errors returned by [`run_command_capture_stdout_cancellable`] and
-/// [`run_command_capture_stdout_with_controller`].
+/// Errors returned by [`run_command_capture_stdout_cancellable`],
+/// [`run_command_capture_stdout_with_controller`], and
+/// [`run_command_capture_stdout_with_spawner`].
 #[derive(Debug, Error)]
 pub enum StarpipeError {
     /// The caller's cancellation predicate returned `true`.
@@ -78,7 +79,7 @@ pub fn run_command_capture_stdout_cancellable(
     command: Command,
     should_cancel: impl Fn() -> bool,
 ) -> Result<Vec<u8>, StarpipeError> {
-    run_inner(command, None, should_cancel)
+    run_command_capture_stdout_with_spawner(command, None, Command::spawn, should_cancel)
 }
 
 /// Runs `command` like [`run_command_capture_stdout_cancellable`], registering its stderr drain
@@ -88,12 +89,34 @@ pub fn run_command_capture_stdout_with_controller(
     controller: &DrainController,
     should_cancel: impl Fn() -> bool,
 ) -> Result<Vec<u8>, StarpipeError> {
-    run_inner(command, Some(controller), should_cancel)
+    run_command_capture_stdout_with_spawner(
+        command,
+        Some(controller),
+        Command::spawn,
+        should_cancel,
+    )
+}
+
+/// Runs `command` like [`run_command_capture_stdout_cancellable`], delegating process creation to
+/// `spawn` so callers can apply custom setup (such as process groups or PID registration) while
+/// reusing the pipe-draining, cancellation polling, and stderr-tail error handling loop.
+///
+/// `stdout` and `stderr` are configured to [`Stdio::piped()`] before `spawn` is invoked. If
+/// `should_cancel()` is already `true`, `spawn` is not called. When `controller` is `Some`,
+/// stderr is drained through it; otherwise a standalone [`ChildFdDrain`] is used.
+pub fn run_command_capture_stdout_with_spawner(
+    command: Command,
+    controller: Option<&DrainController>,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<Child>,
+    should_cancel: impl Fn() -> bool,
+) -> Result<Vec<u8>, StarpipeError> {
+    run_inner(command, controller, spawn, should_cancel)
 }
 
 fn run_inner(
     mut command: Command,
     controller: Option<&DrainController>,
+    spawn: impl FnOnce(&mut Command) -> std::io::Result<Child>,
     should_cancel: impl Fn() -> bool,
 ) -> Result<Vec<u8>, StarpipeError> {
     if should_cancel() {
@@ -101,7 +124,7 @@ fn run_inner(
     }
 
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(StarpipeError::Spawn)?;
+    let mut child = spawn(&mut command).map_err(StarpipeError::Spawn)?;
 
     let stderr_pipe = match child.stderr.take() {
         Some(pipe) => pipe,

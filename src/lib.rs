@@ -10,6 +10,11 @@
 //! and a single shared `kqueue` poller without losing or duplicating bytes. On other platforms,
 //! drains use a portable dedicated reader thread.
 //!
+//! Drains support [`DrainRetention::Collect`] (default), [`DrainRetention::Discard`] (zero-buffer
+//! draining to EOF), [`DrainRetention::Bounded`] (per-drain and optional shared atomic byte
+//! caps), and streaming UTF-8 lossy line callbacks via [`ChildFdDrain::start_lines`] and
+//! [`DrainController::start_lines`].
+//!
 //! # Example
 //!
 //! ```rust
@@ -30,6 +35,9 @@ pub mod drain;
 
 pub use cancellable::{
     run_command_capture_stdout_cancellable, run_command_capture_stdout_with_controller,
-    stderr_tail_snippet, StarpipeError,
+    run_command_capture_stdout_with_spawner, stderr_tail_snippet, StarpipeError,
 };
-pub use drain::{ChildFdDrain, DrainController, DrainMode, DrainOptions};
+pub use drain::{
+    ChildFdDrain, DrainController, DrainMode, DrainOptions, DrainOutput, DrainRetention,
+    DEFAULT_MAX_LINE_BYTES,
+};
