@@ -178,11 +178,6 @@ impl DrainBuffer {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn is_collect(&self) -> bool {
-        matches!(self.retention, DrainRetention::Collect)
-    }
-
     fn record_seen(&mut self, count: usize) {
         self.bytes_seen = self.bytes_seen.saturating_add(count);
     }
@@ -506,6 +501,8 @@ impl DrainController {
 struct DrainState {
     observed: AtomicBool,
     dedicated_only: bool,
+    #[cfg(target_os = "macos")]
+    is_collect: bool,
     finish_requested: AtomicBool,
     #[cfg(target_os = "macos")]
     finish_timeout: Duration,
@@ -519,11 +516,6 @@ struct DrainState {
 impl DrainState {
     fn mode(&self) -> DrainMode {
         DrainMode::from_u8(self.mode.load(Ordering::Acquire))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn is_collect(&self) -> bool {
-        lock_unpoisoned(&self.buffer).is_collect()
     }
 
     fn record_bytes_seen(&self, count: usize) {
@@ -630,6 +622,8 @@ impl ChildFdDrain {
         #[cfg(not(target_os = "macos"))]
         let _ = options;
         let dedicated_only = line_sink.is_some();
+        #[cfg(target_os = "macos")]
+        let is_collect = !dedicated_only && matches!(retention, DrainRetention::Collect);
         let observed = observed || dedicated_only;
         let file = File::from(pipe.into());
         #[cfg(target_os = "macos")]
@@ -657,6 +651,8 @@ impl ChildFdDrain {
         let state = Arc::new(DrainState {
             observed: AtomicBool::new(observed),
             dedicated_only,
+            #[cfg(target_os = "macos")]
+            is_collect,
             finish_requested: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             finish_timeout: options.finish_timeout,
@@ -887,6 +883,7 @@ mod macos {
         let fd = file.as_raw_fd();
         let mut total_read = 0usize;
         let mut buffer = lock_unpoisoned(&state.buffer);
+        let mut keep = true;
         while total_read < MAX_READ_BURST {
             buffer.bytes.reserve(READ_CHUNK);
             let len = buffer.bytes.len();
@@ -905,7 +902,6 @@ mod macos {
                 let count = rc as usize;
                 // SAFETY: `libc::read` initialized `count <= max_read` bytes at `len`.
                 unsafe { buffer.bytes.set_len(len + count) };
-                buffer.bytes_seen = buffer.bytes_seen.saturating_add(count);
                 total_read += count;
                 if count < max_read {
                     // Yield to level-triggered kqueue on short read instead of an extra EAGAIN syscall.
@@ -914,16 +910,21 @@ mod macos {
                 continue;
             }
             if rc == 0 {
-                return false;
+                keep = false;
+                break;
             }
             let error = std::io::Error::last_os_error();
             match error.kind() {
                 ErrorKind::Interrupted => continue,
-                ErrorKind::WouldBlock => return true,
-                _ => return false,
+                ErrorKind::WouldBlock => break,
+                _ => {
+                    keep = false;
+                    break;
+                }
             }
         }
-        true
+        buffer.bytes_seen = buffer.bytes_seen.saturating_add(total_read);
+        keep
     }
 
     fn read_ready_buffered(
@@ -965,7 +966,7 @@ mod macos {
         scratch: &mut Vec<u8>,
         line_sink: Option<&mut LineSink>,
     ) -> bool {
-        if line_sink.is_none() && state.is_collect() {
+        if state.is_collect {
             read_ready_collect(file, state)
         } else {
             read_ready_buffered(file, state, scratch, line_sink)
@@ -1310,6 +1311,7 @@ mod macos {
                 let state = Arc::new(DrainState {
                     observed: AtomicBool::new(false),
                     dedicated_only: false,
+                    is_collect: true,
                     finish_requested: AtomicBool::new(true),
                     finish_timeout: DEFAULT_FINISH_TIMEOUT,
                     mode: AtomicU8::new(DrainMode::Shared as u8),
