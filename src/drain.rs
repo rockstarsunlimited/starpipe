@@ -178,6 +178,7 @@ impl DrainBuffer {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn is_collect(&self) -> bool {
         matches!(self.retention, DrainRetention::Collect)
     }
