@@ -6,9 +6,10 @@ fn main() {}
 #[cfg(unix)]
 mod unix_benches {
     use criterion::{
-        black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
+        criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
     };
     use starpipe::DrainController;
+    use std::hint::black_box;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::thread;
